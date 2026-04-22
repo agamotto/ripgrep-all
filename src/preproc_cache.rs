@@ -39,10 +39,10 @@ impl CacheKey {
         };
         Ok(Self {
             config_hash: if postprocess {
-                "a41e2e9".to_string()
+                "b72c4f1".to_string()
             } else {
-                "f1502a3".to_string()
-            }, // todo: when we add more config options that affect caching, create a struct and actually hash it
+                "e8a3d2c".to_string()
+            },
             adapter: adapter.metadata().name.clone(),
             adapter_version: adapter.metadata().version,
             file_path: filepath_hint.clean().to_string_lossy().to_string(),

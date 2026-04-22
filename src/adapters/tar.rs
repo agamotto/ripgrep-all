@@ -113,18 +113,18 @@ mod tests {
         let o = adapted_to_vec(r).await.context("adapted_to_vec")?;
         assert_eq!(
             String::from_utf8(o).context("parsing utf8")?,
-            "PREFIX:dir/file-b.pdf: Page 1: hello world
-PREFIX:dir/file-b.pdf: Page 1: this is just a test.
-PREFIX:dir/file-b.pdf: Page 1: 
-PREFIX:dir/file-b.pdf: Page 1: 1
-PREFIX:dir/file-b.pdf: Page 1: 
-PREFIX:dir/file-b.pdf: Page 1: 
-PREFIX:dir/file-a.pdf: Page 1: hello world
-PREFIX:dir/file-a.pdf: Page 1: this is just a test.
-PREFIX:dir/file-a.pdf: Page 1: 
-PREFIX:dir/file-a.pdf: Page 1: 1
-PREFIX:dir/file-a.pdf: Page 1: 
-PREFIX:dir/file-a.pdf: Page 1: 
+            "PREFIX:dir/file-b.pdf: \x1f1:Page 1: hello world
+PREFIX:dir/file-b.pdf: \x1f2:Page 1: this is just a test.
+PREFIX:dir/file-b.pdf: \x1f3:Page 1: 
+PREFIX:dir/file-b.pdf: \x1f4:Page 1: 1
+PREFIX:dir/file-b.pdf: \x1f5:Page 1: 
+PREFIX:dir/file-b.pdf: \x1f6:Page 1: 
+PREFIX:dir/file-a.pdf: \x1f1:Page 1: hello world
+PREFIX:dir/file-a.pdf: \x1f2:Page 1: this is just a test.
+PREFIX:dir/file-a.pdf: \x1f3:Page 1: 
+PREFIX:dir/file-a.pdf: \x1f4:Page 1: 1
+PREFIX:dir/file-a.pdf: \x1f5:Page 1: 
+PREFIX:dir/file-a.pdf: \x1f6:Page 1: 
 "
         );
         Ok(())

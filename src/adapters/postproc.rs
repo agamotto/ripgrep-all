@@ -33,8 +33,8 @@ impl GetMetadata for PostprocPrefix {
         lazy_static::lazy_static! {
             static ref METADATA: AdapterMeta = AdapterMeta {
                 name: "postprocprefix".to_owned(),
-                version: 1,
-                description: "Adds the line prefix to each line (e.g. the filename within a zip)".to_owned(),
+                version: 2,
+                description: "Adds the line prefix and line number to each line (e.g. the filename within a zip)".to_owned(),
                 recurses: false,
                 fast_matchers: vec![],
                 slow_matchers: None,
@@ -128,25 +128,45 @@ async fn postproc_encoding(
     }
 }
 
-/// Adds the given prefix to each line in an `AsyncRead`.
+/// Adds the given prefix and a per-file line number to each line in an `AsyncRead`.
+///
+/// Output format per line: `{line_prefix}{line_number}:{content}`
+/// e.g. `inner/path.md:27: some content` or `1: some content` (when prefix is empty)
 pub fn postproc_prefix<T: AsyncRead + Send>(
     line_prefix: &str,
     inp: T,
 ) -> impl AsyncRead + Send + use<T> {
-    let line_prefix_n = format!("\n{line_prefix}"); // clone since we need it later
-    let line_prefix_o = Bytes::copy_from_slice(line_prefix.as_bytes());
-    let regex = regex::bytes::Regex::new("\n").unwrap();
+    let line_prefix_bytes = Bytes::copy_from_slice(line_prefix.as_bytes());
     let inp_stream = ReaderStream::new(inp);
     let oup_stream = stream! {
-        yield Ok(line_prefix_o);
+        let mut line_number: usize = 1;
+        let mut buf = Vec::new();
         for await chunk in inp_stream {
             match chunk {
                 Err(e) => yield Err(e),
                 Ok(chunk) => {
-                    if chunk.contains(&b'\n') {
-                        yield Ok(Bytes::copy_from_slice(&regex.replace_all(&chunk, line_prefix_n.as_bytes())));
-                    } else {
-                        yield Ok(chunk);
+                    let mut start = 0;
+                    for (i, &byte) in chunk.iter().enumerate() {
+                        if byte == b'\n' {
+                            buf.extend_from_slice(&line_prefix_bytes);
+                            buf.push(0x1f);
+                            buf.extend_from_slice(line_number.to_string().as_bytes());
+                            buf.push(b':');
+                            buf.extend_from_slice(&chunk[start..=i]);
+                            line_number += 1;
+                            start = i + 1;
+                        }
+                    }
+                    if start < chunk.len() {
+                        buf.extend_from_slice(&line_prefix_bytes);
+                        buf.push(0x1f);
+                        buf.extend_from_slice(line_number.to_string().as_bytes());
+                        buf.push(b':');
+                        buf.extend_from_slice(&chunk[start..]);
+                    }
+                    if !buf.is_empty() {
+                        yield Ok(Bytes::copy_from_slice(&buf));
+                        buf.clear();
                     }
                 }
             }
@@ -299,11 +319,11 @@ mod tests {
 
         assert_eq!(
             String::from_utf8(buf)?,
-            "PREFIX:Page 1: 
-PREFIX:Page 2: 
-PREFIX:Page 3: HelloWorld
-PREFIX:Page 3: 
-PREFIX:Page 3: 
+            "PREFIX:\x1f1:Page 1: 
+PREFIX:\x1f2:Page 2: 
+PREFIX:\x1f3:Page 3: HelloWorld
+PREFIX:\x1f4:Page 3: 
+PREFIX:\x1f5:Page 3: 
 ",
         );
 
@@ -319,7 +339,7 @@ PREFIX:Page 3:
             .await;
         println!("{}", String::from_utf8_lossy(&output));
         assert!(res.is_ok());
-        assert_eq!(output, b"prefix: Hello\nprefix: World");
+        assert_eq!(output, b"prefix: \x1f1:Hello\nprefix: \x1f2:World");
     }
 
     async fn test_from_strs(
@@ -365,8 +385,8 @@ PREFIX:Page 3:
             0x00, 0x77, 0x00, 0x6f, 0x00, 0x72, 0x00, 0x6c, 0x00, 0x64, 0x00, 0x20, 0xd8, 0x3d,
             0xdc, 0xa9, 0x00, 0x0a,
         ];
-        test_from_bytes(false, "", utf16lebom, "hello world 💩\n").await?;
-        test_from_bytes(false, "", utf16bebom, "hello world 💩\n").await?;
+        test_from_bytes(false, "", utf16lebom, "\x1f1:hello world 💩\n").await?;
+        test_from_bytes(false, "", utf16bebom, "\x1f1:hello world 💩\n").await?;
         Ok(())
     }
 
@@ -385,7 +405,7 @@ PREFIX:Page 3:
         test_from_strs(true, "", inp, oup).await?;
 
         let inp = "What is this\nThis is a test\nFoo\x0c\nHelloooo\nHow are you?\x0c\nGreat!";
-        let oup = "foo.pdf:What is this\nfoo.pdf:This is a test\nfoo.pdf:Foo\x0c\nfoo.pdf:Helloooo\nfoo.pdf:How are you?\x0c\nfoo.pdf:Great!";
+        let oup = "foo.pdf:\x1f1:What is this\nfoo.pdf:\x1f2:This is a test\nfoo.pdf:\x1f3:Foo\x0c\nfoo.pdf:\x1f4:Helloooo\nfoo.pdf:\x1f5:How are you?\x0c\nfoo.pdf:\x1f6:Great!";
 
         test_from_strs(false, "foo.pdf:", inp, oup).await?;
 
@@ -398,10 +418,10 @@ PREFIX:Page 3:
             false,
             "foo:",
             "this is a test \n\n \0 foo",
-            "foo:[rga: binary data]",
+            "foo:\x1f1:[rga: binary data]",
         )
         .await?;
-        test_from_strs(false, "foo:", "\0", "foo:[rga: binary data]").await?;
+        test_from_strs(false, "foo:", "\0", "foo:\x1f1:[rga: binary data]").await?;
         Ok(())
     }
 

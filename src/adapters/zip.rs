@@ -252,7 +252,7 @@ mod test {
 
         assert_eq!(
             String::from_utf8(buf)?,
-            "PREFIX:outer.txt: outer text file\nPREFIX:inner.zip: inner.txt: inner text file\n",
+            "PREFIX:outer.txt: \x1f1:outer text file\nPREFIX:inner.zip: inner.txt: \x1f1:inner text file\n",
         );
 
         Ok(())
