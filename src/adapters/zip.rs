@@ -4,6 +4,8 @@ use anyhow::*;
 use async_stream::stream;
 use lazy_static::lazy_static;
 use log::*;
+use std::path::PathBuf;
+use std::result::Result::{Err, Ok};
 
 // TODO: allow users to configure file extensions instead of hard coding the list
 // https://github.com/phiresky/ripgrep-all/pull/208#issuecomment-2173241243
@@ -21,7 +23,7 @@ lazy_static! {
             .collect(),
         slow_matchers: Some(vec![FileMatcher::MimeType("application/zip".to_owned())]),
         keep_fast_matchers_if_accurate: false,
-        disabled_by_default: false
+        disabled_by_default: false,
     };
 }
 #[derive(Default, Clone)]
@@ -45,7 +47,6 @@ impl FileAdapter for ZipAdapter {
         ai: AdaptInfo,
         _detection_reason: &FileMatcher,
     ) -> Result<AdaptedFilesIterBox> {
-        // let (s, r) = mpsc::channel(1);
         let AdaptInfo {
             inp,
             filepath_hint,
@@ -57,40 +58,48 @@ impl FileAdapter for ZipAdapter {
             ..
         } = ai;
         if is_real_file {
-            use async_zip::read::fs::ZipFileReader;
+            use async_zip::tokio::read::fs::ZipFileReader;
+            use tokio_util::compat::FuturesAsyncReadCompatExt;
 
             let zip = ZipFileReader::new(&filepath_hint).await?;
+            let entries = zip.file().entries().to_vec();
+
             let s = stream! {
-                for i in 0..zip.file().entries().len() {
-                    let file = zip.get_entry(i)?;
-                    let reader = zip.entry(i).await?;
-                    if file.filename().ends_with('/') {
+                for (i, file) in entries.iter().enumerate() {
+                    let filename = match file.filename().as_str() {
+                        Ok(s) => s.to_owned(),
+                        Err(_) => {
+                            warn!("Non-UTF-8 filename in zip, skipping entry");
+                            continue;
+                        }
+                    };
+                    if matches!(file.dir(), Ok(true)) {
                         continue;
                     }
+
+                    let reader = match zip.reader_without_entry(i).await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            warn!("Failed to open entry {filename} in zip: {e}, skipping");
+                            continue;
+                        }
+                    };
+
                     debug!(
                         "{}{}|{}: {} ({} packed)",
                         line_prefix,
                         filepath_hint.display(),
-                        file.filename(),
+                        filename,
                         print_bytes(file.uncompressed_size() as f64),
                         print_bytes(file.compressed_size() as f64)
                     );
-                    let new_line_prefix = format!("{}{}: ", line_prefix, file.filename());
-                    let fname = PathBuf::from(file.filename());
-                    tokio::pin!(reader);
-                    // SAFETY: this should be solvable without unsafe but idk how :(
-                    // the issue is that ZipEntryReader borrows from ZipFileReader, but we need to yield it here into the stream
-                    // but then it can't borrow from the ZipFile
-                    let reader2 = unsafe {
-                        std::mem::transmute::<
-                            Pin<&mut (dyn AsyncRead + Send)>,
-                            Pin<&'static mut (dyn AsyncRead + Send)>,
-                        >(reader)
-                    };
+                    let new_line_prefix = format!("{}{}: ", line_prefix, filename);
+                    let fname = PathBuf::from(&filename);
+
                     yield Ok(AdaptInfo {
                         filepath_hint: fname,
                         is_real_file: false,
-                        inp: Box::pin(reader2),
+                        inp: Box::pin(reader.compat()),
                         line_prefix: new_line_prefix,
                         archive_recursion_depth: archive_recursion_depth + 1,
                         postprocess,
@@ -101,53 +110,91 @@ impl FileAdapter for ZipAdapter {
 
             Ok(Box::pin(s))
         } else {
-            use async_zip::read::stream::ZipFileReader;
-            let mut zip = ZipFileReader::new(inp);
+            use async_zip::base::read::stream::ZipFileReader;
+            use tokio_util::compat::TokioAsyncReadCompatExt;
+
+            let compat = tokio::io::BufReader::new(inp).compat();
+            let mut reader = ZipFileReader::new(compat);
 
             let s = stream! {
-                    trace!("begin zip");
-                    while let Some(mut entry) = zip.next_entry().await? {
-                        trace!("zip next entry");
-                        let file = entry.entry();
-                        if file.filename().ends_with('/') {
-                            zip = entry.skip().await?;
+                loop {
+                    let mut reading = match reader.next_with_entry().await {
+                        Ok(Some(r)) => r,
+                        Ok(None) => break,
+                        Err(e) => {
+                            warn!("Error reading zip entry: {:#}", e);
+                            break;
+                        }
+                    };
 
+                    let entry = reading.reader().entry();
+                    let filename = match entry.filename().as_str() {
+                        Ok(s) => s.to_owned(),
+                        Err(_) => {
+                            warn!("Non-UTF-8 filename in zip, skipping entry");
+                            reader = match reading.skip().await {
+                                Ok(r) => r,
+                                Err(e) => {
+                                    warn!("Failed to skip entry in zip: {e}");
+                                    break;
+                                }
+                            };
                             continue;
                         }
-                        debug!(
-                            "{}{}|{}: {} ({} packed)",
-                            line_prefix,
-                            filepath_hint.display(),
-                            file.filename(),
-                            print_bytes(file.uncompressed_size() as f64),
-                            print_bytes(file.compressed_size() as f64)
-                        );
-                        let new_line_prefix = format!("{}{}: ", line_prefix, file.filename());
-                        let fname = PathBuf::from(file.filename());
-                        let reader = entry.reader();
-                        tokio::pin!(reader);
-                        // SAFETY: this should be solvable without unsafe but idk how :(
-                        // the issue is that ZipEntryReader borrows from ZipFileReader, but we need to yield it here into the stream
-                        // but then it can't borrow from the ZipFile
-                        let reader2 = unsafe {
-                            std::mem::transmute::<
-                                Pin<&mut (dyn AsyncRead + Send)>,
-                                Pin<&'static mut (dyn AsyncRead + Send)>,
-                            >(reader)
+                    };
+                    if matches!(entry.dir(), Ok(true)) {
+                        reader = match reading.skip().await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                warn!("Failed to skip directory entry in zip: {e}");
+                                break;
+                            }
                         };
-                        yield Ok(AdaptInfo {
-                            filepath_hint: fname,
-                            is_real_file: false,
-                            inp: Box::pin(reader2),
-                            line_prefix: new_line_prefix,
-                            archive_recursion_depth: archive_recursion_depth + 1,
-                            postprocess,
-                            config: config.clone(),
-                        });
-                        zip = entry.done().await.context("going to next file in zip but entry was not read fully")?;
+                        continue;
+                    }
 
+                    debug!(
+                        "{}{}|{}: {} ({} packed)",
+                        line_prefix,
+                        filepath_hint.display(),
+                        filename,
+                        print_bytes(entry.uncompressed_size() as f64),
+                        print_bytes(entry.compressed_size() as f64)
+                    );
+                    let new_line_prefix = format!("{}{}: ", line_prefix, filename);
+                    let fname = PathBuf::from(&filename);
+
+                    let mut buf = Vec::new();
+                    if let Err(e) = reading.reader_mut().read_to_end_checked(&mut buf).await {
+                        warn!("Failed to read entry {filename} from zip: {e}, skipping");
+                        reader = match reading.skip().await {
+                            Ok(r) => r,
+                            Err(e2) => {
+                                warn!("Failed to skip entry in zip: {e2}");
+                                break;
+                            }
+                        };
+                        continue;
+                    }
+
+                    reader = match reading.done().await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            warn!("Failed to finalize entry {filename} in zip: {e}");
+                            break;
+                        }
+                    };
+
+                    yield Ok(AdaptInfo {
+                        filepath_hint: fname,
+                        is_real_file: false,
+                        inp: Box::pin(std::io::Cursor::new(buf)),
+                        line_prefix: new_line_prefix,
+                        archive_recursion_depth: archive_recursion_depth + 1,
+                        postprocess,
+                        config: config.clone(),
+                    });
                 }
-                trace!("zip over");
             };
 
             Ok(Box::pin(s))
@@ -155,46 +202,10 @@ impl FileAdapter for ZipAdapter {
     }
 }
 
-/*struct ZipAdaptIter {
-    inp: AdaptInfo,
-}
-impl<'a> AdaptedFilesIter for ZipAdaptIter<'a> {
-    fn next<'b>(&'b mut self) -> Option<AdaptInfo<'b>> {
-        let line_prefix = &self.inp.line_prefix;
-        let filepath_hint = &self.inp.filepath_hint;
-        let archive_recursion_depth = &self.inp.archive_recursion_depth;
-        let postprocess = self.inp.postprocess;
-        ::zip::read::read_zipfile_from_stream(&mut self.inp.inp)
-            .unwrap()
-            .and_then(|file| {
-                if file.is_dir() {
-                    return None;
-                }
-                debug!(
-                    "{}{}|{}: {} ({} packed)",
-                    line_prefix,
-                    filepath_hint.to_string_lossy(),
-                    file.name(),
-                    print_bytes(file.size() as f64),
-                    print_bytes(file.compressed_size() as f64)
-                );
-                let line_prefix = format!("{}{}: ", line_prefix, file.name());
-                Some(AdaptInfo {
-                    filepath_hint: PathBuf::from(file.name()),
-                    is_real_file: false,
-                    inp: Box::new(file),
-                    line_prefix,
-                    archive_recursion_depth: archive_recursion_depth + 1,
-                    postprocess,
-                    config: RgaConfig::default(), //config.clone(),
-                })
-            })
-    }
-}*/
-
 #[cfg(test)]
 mod test {
-    use async_zip::{Compression, ZipEntryBuilder, write::ZipFileWriter};
+    use async_zip::tokio::write::ZipFileWriter;
+    use async_zip::{Compression, ZipEntryBuilder};
 
     use super::*;
     use crate::{preproc::loop_adapt, test_utils::*};
@@ -202,15 +213,14 @@ mod test {
 
     #[async_recursion::async_recursion]
     async fn create_zip(fname: &str, content: &str, add_inner: bool) -> Result<Vec<u8>> {
-        let v = Vec::new();
-        let mut cursor = std::io::Cursor::new(v);
-        let mut zip = ZipFileWriter::new(&mut cursor);
+        let mut buf = Vec::new();
+        let mut zip = ZipFileWriter::with_tokio(&mut buf);
 
-        let options = ZipEntryBuilder::new(fname.to_string(), Compression::Stored);
+        let options = ZipEntryBuilder::new(fname.to_string().into(), Compression::Stored);
         zip.write_entry_whole(options, content.as_bytes()).await?;
 
         if add_inner {
-            let opts = ZipEntryBuilder::new("inner.zip".to_string(), Compression::Stored);
+            let opts = ZipEntryBuilder::new("inner.zip".to_string().into(), Compression::Stored);
             zip.write_entry_whole(
                 opts,
                 &create_zip("inner.txt", "inner text file", false).await?,
@@ -218,7 +228,7 @@ mod test {
             .await?;
         }
         zip.close().await?;
-        Ok(cursor.into_inner())
+        Ok(buf)
     }
 
     #[tokio::test]
@@ -226,19 +236,9 @@ mod test {
         let zip = test_data_dir().join("only-seek-zip.zip");
         let (a, d) = simple_fs_adapt_info(&zip).await?;
         let _v = adapted_to_vec(loop_adapt(&ZipAdapter::new(), d, a).await?).await?;
-        // assert_eq!(String::from_utf8(v)?, "");
 
         Ok(())
     }
-    /*#[tokio::test]
-    async fn only_seek_zip_mem() -> Result<()> {
-        let zip = test_data_dir().join("only-seek-zip.zip");
-        let (a, d) = simple_adapt_info(&zip, Box::pin(File::open(&zip).await?));
-        let v = adapted_to_vec(loop_adapt(&ZipAdapter::new(), d, a)?).await?;
-        // assert_eq!(String::from_utf8(v)?, "");
-
-        Ok(())
-    }*/
     #[tokio::test]
     async fn recurse() -> Result<()> {
         let zipfile = create_zip("outer.txt", "outer text file", true).await?;
