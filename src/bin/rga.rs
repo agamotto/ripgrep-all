@@ -8,7 +8,7 @@ use ripgrep_all as rga;
 use structopt::StructOpt;
 
 use schemars::schema_for;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
@@ -118,8 +118,6 @@ fn main() -> anyhow::Result<()> {
 
     let has_line_number = passthrough_args.iter().any(|a| a == "--line-number" || a == "-n");
 
-    let needs_postprocessing = any_path_requires_preproc(&passthrough_args, &adapters);
-
     let mut cmd = Command::new("rg");
     cmd.arg("--smart-case")
         .arg("--no-line-number")
@@ -129,9 +127,7 @@ fn main() -> anyhow::Result<()> {
         .arg(pre_glob)
         .args(&passthrough_args);
 
-    if needs_postprocessing {
-        cmd.stdout(Stdio::piped());
-    }
+    cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::inherit());
 
     log::debug!("rg command to run: {:?}", cmd);
@@ -139,36 +135,37 @@ fn main() -> anyhow::Result<()> {
         .spawn()
         .map_err(|e| map_exe_error(e, "rg", "Please make sure you have ripgrep installed."))?;
 
-    if needs_postprocessing {
-        let rg_stdout = child.stdout.take().expect("rg stdout should be captured");
-        let mut reader = BufReader::new(rg_stdout);
-        let mut output = Vec::new();
-        reader.read_to_end(&mut output)?;
+    // rga-preproc unconditionally injects `\x1f{lineno}:` markers per inner-file
+    // line whenever the postproc adapter is enabled (default). We must always
+    // run the cleanup pass to strip/rewrite them, otherwise `.pdf` / `.docx` /
+    // single-file searches that go through rga-preproc would leak raw 0x1f
+    // bytes to stdout. Lines without markers (plain files not handled by any
+    // adapter) pass through unchanged.
+    let rg_stdout = child.stdout.take().expect("rg stdout should be captured");
+    let mut reader = BufReader::new(rg_stdout);
+    let stdout = std::io::stdout();
+    let mut writer = BufWriter::new(stdout.lock());
 
-        let stdout = std::io::stdout();
-        let mut writer = BufWriter::new(stdout.lock());
-
-        if output.contains(&0x1f) || (is_json && output.windows(6).any(|w| w == b"\\u001f")) {
-            let text = String::from_utf8_lossy(&output);
-            for line in text.lines() {
-                let mut line_with_newline = line.to_string();
-                line_with_newline.push('\n');
-                if line.contains('\x1f') || line.contains("\\u001f") {
-                    let processed = if is_json {
-                        process_json_line(&line_with_newline)
-                    } else {
-                        process_text_line(&line_with_newline, has_line_number)
-                    };
-                    writer.write_all(processed.as_bytes())?;
-                } else {
-                    writer.write_all(line_with_newline.as_bytes())?;
-                }
-            }
-        } else {
-            writer.write_all(&output)?;
+    let mut buf = Vec::<u8>::new();
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
         }
-        writer.flush()?;
+        if buf.contains(&0x1f) || (is_json && buf.windows(6).any(|w| w == b"\\u001f")) {
+            let line = String::from_utf8_lossy(&buf);
+            let processed = if is_json {
+                process_json_line(&line)
+            } else {
+                process_text_line(&line, has_line_number)
+            };
+            writer.write_all(processed.as_bytes())?;
+        } else {
+            writer.write_all(&buf)?;
+        }
     }
+    writer.flush()?;
 
     let result = child.wait()?;
 
@@ -177,52 +174,6 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(result.code().unwrap_or(1));
     }
     Ok(())
-}
-
-fn any_path_requires_preproc(
-    passthrough_args: &[std::ffi::OsString],
-    adapters: &[std::sync::Arc<dyn FileAdapter>],
-) -> bool {
-    let extensions: Vec<String> = adapters
-        .iter()
-        .flat_map(|a| &a.metadata().fast_matchers)
-        .flat_map(|m| match m {
-            FastFileMatcher::FileExtension(ext) => vec![ext.clone(), ext.to_ascii_uppercase()],
-        })
-        .collect();
-
-    let archive_exts = ["zip", "ZIP", "jar", "JAR", "tar", "TAR", "gz", "GZ", "bz2", "BZ2", "xz", "XZ", "zst", "ZST", "tgz", "TGZ", "tbz", "TBZ", "tbz2", "TBZ2", "als", "ALS"];
-
-    let has_archive_ext = |path: &std::path::Path| -> bool {
-        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if archive_exts.contains(&ext) {
-                return true;
-            }
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                let combined = format!("{}.{}", stem, ext);
-                for e in &extensions {
-                    if combined.ends_with(e) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
-    };
-
-    for arg in passthrough_args {
-        if let Some(s) = arg.to_str() {
-            let path = std::path::Path::new(s);
-            if has_archive_ext(path) {
-                return true;
-            }
-            if path.is_dir() {
-                return true;
-            }
-        }
-    }
-
-    false
 }
 
 /// add the directory that contains `rga` to PATH, so rga-preproc can find pandoc etc (if we are on Windows where we include dependent binaries)
@@ -258,30 +209,51 @@ fn process_text_line(line: &str, has_line_number: bool) -> String {
 
     let our_lineno = &after_marker[..colon_pos];
     let before_marker = &line[..marker_pos];
+    let content = &after_marker[colon_pos + 1..];
 
     if has_line_number {
-        let first_colon = match before_marker.find(':') {
-            Some(c) => c,
-            None => return format!("{}{}:{}", before_marker, our_lineno, &after_marker[colon_pos + 1..]),
-        };
-        let second_colon = match before_marker[first_colon + 1..].find(':') {
-            Some(c) => first_colon + 1 + c,
-            None => return format!("{}:{}:{}", &before_marker[..first_colon + 1], our_lineno, &after_marker[colon_pos + 1..]),
-        };
-        let global_lineno = &before_marker[first_colon + 1..second_colon];
-        if global_lineno.chars().all(|c| c.is_ascii_digit()) && !global_lineno.is_empty() {
-            return format!(
-                "{}{}{}{}",
-                &before_marker[..first_colon + 1],
-                our_lineno,
-                &before_marker[second_colon..],
-                &after_marker[colon_pos + 1..]
-            );
-        }
-        format!("{}{}:{}", before_marker, our_lineno, &after_marker[colon_pos + 1..])
+        // rg emitted its own (wrong, cumulative) lineno somewhere in
+        // before_marker. Replace the first digit-span between two separators
+        // with our inner-file lineno. Falls back to inserting our_lineno if no
+        // rg lineno span is found.
+        let fixed = replace_rg_lineno(before_marker, our_lineno);
+        format!("{fixed}{content}")
     } else {
-        format!("{}{}:{}", before_marker, our_lineno, &after_marker[colon_pos + 1..])
+        // user didn't ask for line numbers; just strip the marker
+        format!("{before_marker}{content}")
     }
+}
+
+/// Replace the first all-digit span between two separators (`:` or `-`) in
+/// `before_marker` with `our_lineno`. This locates ripgrep's emitted line
+/// number (which counts cumulative preproc output lines and is wrong for
+/// archive-internal files) and swaps it for the correct inner-file line number.
+///
+/// Handles both `path:lineno:` (matches) and `path-lineno-` (context lines)
+/// separators. Windows drive-letter colons and ports in URL-like paths are
+/// skipped because the span after them is not all digits or not bounded by
+/// separators on both sides.
+fn replace_rg_lineno(before_marker: &str, our_lineno: &str) -> String {
+    let bytes = before_marker.as_bytes();
+    let mut prev_sep: Option<usize> = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b':' || b == b'-' {
+            if let Some(start) = prev_sep {
+                let span = &before_marker[start + 1..i];
+                if !span.is_empty() && span.bytes().all(|c| c.is_ascii_digit()) {
+                    return format!(
+                        "{}{}{}",
+                        &before_marker[..start + 1],
+                        our_lineno,
+                        &before_marker[i..]
+                    );
+                }
+            }
+            prev_sep = Some(i);
+        }
+    }
+    // no rg lineno slot found; insert our_lineno before the content
+    format!("{before_marker}{our_lineno}:")
 }
 
 fn process_json_line(line: &str) -> String {
@@ -369,4 +341,65 @@ fn process_json_line(line: &str) -> String {
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_line_no_marker_passes_through() {
+        let line = "archive.zip:hello world\n";
+        assert_eq!(process_text_line(line, false), line);
+        assert_eq!(process_text_line(line, true), line);
+    }
+
+    #[test]
+    fn text_line_strip_when_no_line_number() {
+        // rga-preproc added `inner.txt:\x1f1:hello`; user did not pass -n.
+        // rg prepends `archive.zip:`. Marker should be stripped entirely.
+        let line = "archive.zip:inner.txt:\x1f1:hello world\n";
+        let out = process_text_line(line, false);
+        assert_eq!(out, "archive.zip:inner.txt:hello world\n");
+    }
+
+    #[test]
+    fn text_line_replace_lineno_with_line_number() {
+        // user passed -n; rg emitted its (wrong) lineno 3 between path separators.
+        // We replace it with our inner-file lineno 1.
+        let line = "archive.zip:3:inner.txt:\x1f1:hello world\n";
+        let out = process_text_line(line, true);
+        assert_eq!(out, "archive.zip:1:inner.txt:hello world\n");
+    }
+
+    #[test]
+    fn text_line_context_line_hyphen_separator() {
+        // context lines (-A/-B/-C) use `-` as separator instead of `:`
+        let line = "archive.zip-3-inner.txt:\x1f1:hello world\n";
+        let out = process_text_line(line, true);
+        assert_eq!(out, "archive.zip-1-inner.txt:hello world\n");
+    }
+
+    #[test]
+    fn text_line_windows_drive_path() {
+        // Windows drive-letter colon must not be mistaken for the lineno separator
+        let line = "C:\\archives\\stuff.zip:3:inner.txt:\x1f1:hello\n";
+        let out = process_text_line(line, true);
+        assert_eq!(out, "C:\\archives\\stuff.zip:1:inner.txt:hello\n");
+    }
+
+    #[test]
+    fn json_line_strips_marker_fixes_offsets_and_lineno() {
+        // Real rg --json --no-line-number output for a line containing our marker.
+        // Our lineno is 5, "hello" starts at raw byte 10 in the preprocessed line.
+        let rg_json = "{\"type\":\"match\",\"data\":{\"path\":{\"text\":\"a.zip\"},\"lines\":{\"text\":\"prefix:\\u001f5:hello world\"},\"line_number\":null,\"absolute_offset\":0,\"submatches\":[{\"match\":{\"text\":\"hello\"},\"start\":10,\"end\":15}]}}";
+        let out = process_json_line(rg_json);
+        // marker \u001f5: stripped from text
+        assert!(out.contains("\"text\":\"prefix:hello world\""), "text should have marker stripped: {out}");
+        // line_number replaced with our lineno 5
+        assert!(out.contains("\"line_number\":5"), "line_number should be 5: {out}");
+        // submatch offsets adjusted: start 10-3=7, end 15-3=12
+        assert!(out.contains("\"start\":7"), "start should be 7: {out}");
+        assert!(out.contains("\"end\":12"), "end should be 12: {out}");
+    }
 }

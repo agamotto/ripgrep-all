@@ -159,12 +159,12 @@ mod tests {
         let o = adapted_to_vec(r).await?;
         assert_eq!(
             String::from_utf8(o)?,
-            "PREFIX:1:Page 1: hello world
-PREFIX:2:Page 1: this is just a test.
-PREFIX:3:Page 1: 
-PREFIX:4:Page 1: 1
-PREFIX:5:Page 1: 
-PREFIX:6:Page 1: 
+            "PREFIX:\x1f1:Page 1: hello world
+PREFIX:\x1f2:Page 1: this is just a test.
+PREFIX:\x1f3:Page 1: 
+PREFIX:\x1f4:Page 1: 1
+PREFIX:\x1f5:Page 1: 
+PREFIX:\x1f6:Page 1: 
 "
         );
         Ok(())

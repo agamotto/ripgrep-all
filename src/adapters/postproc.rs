@@ -33,7 +33,7 @@ impl GetMetadata for PostprocPrefix {
         lazy_static::lazy_static! {
             static ref METADATA: AdapterMeta = AdapterMeta {
                 name: "postprocprefix".to_owned(),
-                version: 2,
+                version: 3,
                 description: "Adds the line prefix and line number to each line (e.g. the filename within a zip)".to_owned(),
                 recurses: false,
                 fast_matchers: vec![],
@@ -130,8 +130,18 @@ async fn postproc_encoding(
 
 /// Adds the given prefix and a per-file line number to each line in an `AsyncRead`.
 ///
-/// Output format per line: `{line_prefix}{line_number}:{content}`
-/// e.g. `inner/path.md:27: some content` or `1: some content` (when prefix is empty)
+/// Output format per line: `{line_prefix}\x1f{line_number}:{content}`
+/// e.g. `inner/path.md:\x1f27: some content`
+///
+/// The `\x1f` (Unit Separator) byte is used as an internal marker so the outer
+/// `rga` binary can locate and strip or rewrite the line number after ripgrep
+/// processes the line. Any literal `\x1f` bytes in the input stream are
+/// escaped to the 4-byte text sequence `\x1f` so they cannot be mistaken for
+/// the marker.
+///
+/// `at_line_start` state is carried across stream chunks so a logical line
+/// split across chunk boundaries still gets exactly one prefix+marker+lineno
+/// prefix (see `test_postproc_prefix_chunked`).
 pub fn postproc_prefix<T: AsyncRead + Send>(
     line_prefix: &str,
     inp: T,
@@ -140,33 +150,35 @@ pub fn postproc_prefix<T: AsyncRead + Send>(
     let inp_stream = ReaderStream::new(inp);
     let oup_stream = stream! {
         let mut line_number: usize = 1;
+        let mut at_line_start: bool = true;
         let mut buf = Vec::new();
         for await chunk in inp_stream {
             match chunk {
                 Err(e) => yield Err(e),
                 Ok(chunk) => {
-                    let mut start = 0;
-                    for (i, &byte) in chunk.iter().enumerate() {
-                        if byte == b'\n' {
+                    buf.clear();
+                    for &byte in chunk.iter() {
+                        if at_line_start {
                             buf.extend_from_slice(&line_prefix_bytes);
                             buf.push(0x1f);
                             buf.extend_from_slice(line_number.to_string().as_bytes());
                             buf.push(b':');
-                            buf.extend_from_slice(&chunk[start..=i]);
-                            line_number += 1;
-                            start = i + 1;
+                            at_line_start = false;
                         }
-                    }
-                    if start < chunk.len() {
-                        buf.extend_from_slice(&line_prefix_bytes);
-                        buf.push(0x1f);
-                        buf.extend_from_slice(line_number.to_string().as_bytes());
-                        buf.push(b':');
-                        buf.extend_from_slice(&chunk[start..]);
+                        if byte == 0x1f {
+                            // escape literal Unit Separator in input so it
+                            // cannot be confused with our marker
+                            buf.extend_from_slice(b"\\x1f");
+                        } else {
+                            buf.push(byte);
+                        }
+                        if byte == b'\n' {
+                            line_number += 1;
+                            at_line_start = true;
+                        }
                     }
                     if !buf.is_empty() {
                         yield Ok(Bytes::copy_from_slice(&buf));
-                        buf.clear();
                     }
                 }
             }
@@ -340,6 +352,38 @@ PREFIX:\x1f5:Page 3:
         println!("{}", String::from_utf8_lossy(&output));
         assert!(res.is_ok());
         assert_eq!(output, b"prefix: \x1f1:Hello\nprefix: \x1f2:World");
+    }
+
+    #[tokio::test]
+    async fn test_postproc_prefix_chunked() {
+        // line split across chunk boundary: "abc\nd" + "ef\n"
+        // must produce one prefix per logical line, not per chunk tail
+        let mut output: Vec<u8> = Vec::new();
+        let mock: Mock = Builder::new()
+            .read(b"abc\nd")
+            .read(b"ef\n")
+            .build();
+        let res = postproc_prefix("P:", mock).read_to_end(&mut output).await;
+        assert!(res.is_ok());
+        assert_eq!(
+            String::from_utf8_lossy(&output),
+            "P:\x1f1:abc\nP:\x1f2:def\n",
+            "logical line split across chunks must keep single prefix + lineno"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_postproc_prefix_escapes_unit_separator() {
+        // literal 0x1f in input must be escaped so it cannot be mistaken for
+        // our marker by rga's postprocessing
+        let mut output: Vec<u8> = Vec::new();
+        let mock: Mock = Builder::new().read(b"a\x1fb\n").build();
+        let res = postproc_prefix("P:", mock).read_to_end(&mut output).await;
+        assert!(res.is_ok());
+        assert_eq!(
+            String::from_utf8_lossy(&output),
+            "P:\x1f1:a\\x1fb\n",
+        );
     }
 
     async fn test_from_strs(
