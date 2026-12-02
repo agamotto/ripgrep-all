@@ -474,7 +474,7 @@ mod test {
             let output = adapted_to_vec(loop_adapt(&ZipAdapter::new(), reason, ai).await?).await?;
             assert_eq!(
                 String::from_utf8(output)?,
-                "PREFIX:dir/first.txt: first\nPREFIX:second.txt: second\n"
+                "PREFIX:dir/first.txt: \x1f1:first\nPREFIX:second.txt: \x1f1:second\n"
             );
         }
         Ok(())
@@ -531,7 +531,7 @@ mod test {
 
         assert_eq!(
             String::from_utf8(buf)?,
-            "PREFIX:outer.txt: outer text file\nPREFIX:inner.zip: inner.txt: inner text file\n",
+            "PREFIX:outer.txt: \x1f1:outer text file\nPREFIX:inner.zip: inner.txt: \x1f1:inner text file\n",
         );
 
         Ok(())
